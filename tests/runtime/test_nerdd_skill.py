@@ -299,6 +299,93 @@ def test_known_page_count_ends_the_read_without_a_trailing_probe(served):
     assert len(served.requests) == 3
 
 
+@pytest.mark.parametrize('pagination', [None, {}, {'next_url': None}])
+def test_known_total_is_authoritative_even_if_next_link_is_missing(served, pagination):
+    first_page = {'data': [{'mol_id': 0, 'probability': 0.4}]}
+    if pagination is not None:
+        first_page['pagination'] = pagination
+    served.respond(results_server({'status': 'completed', 'num_pages_total': 2}, {
+        1: first_page, 2: page([{'mol_id': 1, 'probability': 0.6}])}))
+    output = poll('np_scout')
+    assert output['status'] == 'succeeded'
+    assert properties_of(output, 1) == {'np_likeness': 0.6}
+    assert len(served.requests) == 3
+
+
+def test_incomplete_result_page_cannot_become_final_evidence(served):
+    served.respond(results_server({'status': 'completed', 'num_pages_total': 2}, {
+        1: page([{'mol_id': 0, 'probability': 0.3}], more=True),
+        2: {'data': [{'mol_id': 1, 'probability': 0.4}], 'pagination': {'is_incomplete': True}}}))
+    assert poll('np_scout') == {'status': 'running'}
+
+
+@pytest.mark.parametrize('where', ['status', 'module', 'page_job', 'row', 'page_number'])
+def test_foreign_job_and_wrong_page_are_rejected(served, where):
+    job = {'id': 'job-1', 'job_type': 'np-scout', 'status': 'completed'}
+    row = {'mol_id': 0, 'job_id': 'job-1', 'probability': 0.4}
+    body = {**page([row]), 'job': dict(job)}
+    if where == 'status':
+        job['id'] = 'another'
+    elif where == 'module':
+        job['job_type'] = 'cypstrate'
+    elif where == 'page_job':
+        body['job']['id'] = 'another'
+    elif where == 'row':
+        row['job_id'] = 'another'
+    else:
+        body['pagination']['page'] = 2
+    served.respond(results_server(job, {1: body}))
+    with pytest.raises(ValueError, match='identity|page'):
+        poll('np_scout', count=1)
+
+
+def test_result_metadata_can_supply_the_total_and_omitted_page_links(served):
+    first = {'job': {'id': 'job-1', 'num_pages_total': 2}, 'data': [{'mol_id': 0, 'probability': 0.1}]}
+    served.respond(results_server({'status': 'completed'}, {
+        1: first, 2: page([{'mol_id': 1, 'probability': 0.2}])}))
+    assert poll('np_scout')['status'] == 'succeeded'
+    assert len(served.requests) == 3
+
+
+@pytest.mark.parametrize('total,body', [
+    (1, {'data': [], 'job': {'num_pages_total': 2}}),
+    (True, page([])),
+    (0, page([])),
+    (8, page([])),  # Outside the independent bound of two inputs plus five pages.
+    (None, {'data': []}),
+    (None, {'data': [], 'pagination': []}),
+    (None, {'data': [], 'pagination': {'next_url': False}}),
+    (1, {'data': [], 'pagination': {'is_incomplete': 'false'}}),
+])
+def test_invalid_page_metadata_cannot_end_a_read_silently(served, total, body):
+    served.respond(results_server({'status': 'completed', 'num_pages_total': total}, {1: body}))
+    with pytest.raises(ValueError):
+        poll('np_scout')
+
+
+def test_empty_success_response_cannot_become_a_result(served):
+    def respond(request):
+        if request.url.path.endswith('/results'):
+            return httpx.Response(200, content=b'')
+        return httpx.Response(200, json={'status': 'completed'})
+    served.respond(respond)
+    with pytest.raises(ValueError, match='empty'):
+        poll('np_scout')
+
+
+@pytest.mark.parametrize('bound,limit,error', [
+    ('MAX_RESPONSE_BYTES', 8, DiagnosticError),
+    ('POLL_DEADLINE_SECONDS', -1, DiagnosticError),
+    ('MAX_ROWS', 1, ValueError),
+])
+def test_result_bounds_protect_the_whole_read(served, monkeypatch, bound, limit, error):
+    monkeypatch.setattr(remote, bound, limit)
+    served.respond(results_server({'status': 'completed', 'num_pages_total': 2}, {
+        1: page([{'mol_id': 0, 'probability': 0.4}]), 2: page([{'mol_id': 1, 'probability': 0.5}])}))
+    with pytest.raises(error):
+        poll('np_scout')
+
+
 def test_missing_first_page_of_a_completed_job_is_an_error_not_an_empty_result(served):
     served.respond(results_server({'status': 'completed'}, {}))
     with pytest.raises(DiagnosticError):
@@ -350,16 +437,16 @@ def test_cypstrate_count_requires_every_isozyme(served):
 
 
 def test_fame3r_reduces_atoms_to_molecule_level(served):
-    atoms = [{'mol_id': 0, 'prediction': p, 'prediction_binary': flag}
-             for p, flag in ((0.9, True), (0.1, False), (0.5, True))]
+    atoms = [{'mol_id': 0, 'atom_id': index, 'prediction': p, 'prediction_binary': flag}
+             for index, (p, flag) in enumerate(((0.9, True), (0.1, False), (0.5, True)))]
     served.respond(results_server({'status': 'completed'}, {1: page(atoms)}))
     assert properties_of(poll('fame3r', count=1)) == {
         'som_max_probability': 0.9, 'som_mean_probability': pytest.approx(0.5), 'som_count': 2.0}
 
 
 def test_awesom_adds_uncertainty_with_its_own_names(served):
-    atoms = [{'mol_id': 0, 'prediction': 0.4, 'prediction_binary': True, 'total_uncertainty': 0.2},
-             {'mol_id': 0, 'prediction': 0.2, 'prediction_binary': False, 'total_uncertainty': 0.4}]
+    atoms = [{'mol_id': 0, 'atom_id': 0, 'prediction': 0.4, 'prediction_binary': True, 'total_uncertainty': 0.2},
+             {'mol_id': 0, 'atom_id': 1, 'prediction': 0.2, 'prediction_binary': False, 'total_uncertainty': 0.4}]
     served.respond(results_server({'status': 'completed'}, {1: page(atoms)}))
     properties = properties_of(poll('awesom', count=1))
     assert properties['awesom_som_max_probability'] == 0.4 and properties['awesom_som_count'] == 1.0
@@ -367,15 +454,92 @@ def test_awesom_adds_uncertainty_with_its_own_names(served):
     assert not any(name.startswith('som_') for name in properties)
 
 
-def test_hitdexter_and_skin_doctor_map_native_fields(served):
+@pytest.mark.parametrize('module_id,prefix', [('fame3r', ''), ('awesom', 'awesom_')])
+def test_incomplete_flags_withhold_the_count_and_invalid_probabilities_are_omitted(served, module_id, prefix):
+    rows = [{'mol_id': 0, 'atom_id': 0, 'prediction': 0.2, 'prediction_binary': False},
+            {'mol_id': 0, 'atom_id': 1, 'prediction': 1.7, 'prediction_binary': None},
+            {'mol_id': 0, 'atom_id': 2, 'prediction': True}]
+    served.respond(results_server({'status': 'completed'}, {1: page(rows)}))
+    assert properties_of(poll(module_id, count=1)) == {
+        prefix + 'som_max_probability': 0.2, prefix + 'som_mean_probability': 0.2}
+
+
+@pytest.mark.parametrize('atom_id', [0, -1, True, None, '1'])
+def test_invalid_or_repeated_atom_identity_excludes_only_that_molecule(served, atom_id):
+    first = {'mol_id': 0, 'atom_id': 0, 'prediction': 0.9, 'prediction_binary': True}
+    rows = [first, {**first, 'atom_id': atom_id}, {**first, 'mol_id': 1}]
+    served.respond(results_server({'status': 'completed'}, {1: page(rows)}))
+    output = poll('fame3r')
+    assert output['status'] == 'partial'
+    assert [m['id'] for m in output['result']['measurements']] == ['m1']
+    assert properties_of(output)['som_count'] == 1.0
+    assert 'atom' in output['result']['exclusions'][0]['reason'].lower()
+
+
+def test_atom_identity_is_unique_across_pages_and_scoped_to_the_molecule(served):
+    atom = {'mol_id': 0, 'atom_id': 4, 'prediction': 0.5, 'prediction_binary': True}
+    served.respond(results_server({'status': 'completed', 'num_pages_total': 2}, {
+        1: page([atom], more=True), 2: page([atom, {**atom, 'mol_id': 1}])}))
+    result = poll('awesom')
+    assert result['status'] == 'partial'
+    assert result['result']['exclusions'][0]['id'] == 'm0'
+    assert properties_of(result)['awesom_som_count'] == 1.0
+
+
+def test_numeric_atom_flags_and_uncertainty_have_separate_domains(served):
+    rows = [{'mol_id': 0, 'atom_id': n, 'prediction': None, 'prediction_binary': flag,
+             'total_uncertainty': uncertainty} for n, (flag, uncertainty) in enumerate([
+                 (0, 1.2), (1, 1.6), (0, -1), (1, True), (1, 'nan')])]
+    served.respond(results_server({'status': 'completed'}, {1: page(rows)}))
+    assert properties_of(poll('awesom', count=1)) == {
+        'awesom_som_count': 3, 'awesom_total_uncertainty': pytest.approx(1.4)}
+
+
+def test_hitdexter_maps_native_fields(served):
     served.respond(results_server({'status': 'completed'}, {1: page([
         {'mol_id': 0, **{f'prediction_{n}': 0.1 * n for n in range(1, 7)}}])}))
     properties = properties_of(poll('hitdexter3', count=1))
     assert properties['promiscuity_risk'] == pytest.approx(0.6) and len(properties) == 7
+
+
+def test_skin_doctor_preserves_class_p_values_without_normalizing(served):
     served.respond(results_server({'status': 'completed'}, {1: page([
-        {'mol_id': 0, 'p_sens_class': '0.7', 'p_nonsens_class': 0.3}])}))
+        {'mol_id': 0, 'p_sens_class': '0.32', 'p_nonsens_class': 0.28}])}))
     assert properties_of(poll('skin_doctor_cp', count=1)) == {
-        'skin_sensitization_probability': 0.7, 'skin_nonsensitization_probability': 0.3}
+        'skin_sensitization_p_value': 0.32, 'skin_nonsensitization_p_value': 0.28}
+
+
+@pytest.mark.parametrize('bad', [True, False, -0.01, '1.01', 'inf', 'NaN', None])
+def test_invalid_scores_cannot_bypass_bounds_or_complete_a_risk_score(served, bad):
+    row = {'mol_id': 0, **{f'prediction_{n}': 0.4 for n in range(1, 7)}, 'prediction_1': bad}
+    served.respond(results_server({'status': 'completed'}, {1: page([row])}))
+    for name, component, aggregate in (
+        ('cyplebrity', 'cyp1a2_inhibition', 'cyp_inhibition_risk'),
+        ('hitdexter3', 'promiscuity_target_based', 'promiscuity_risk'),
+    ):
+        properties = properties_of(poll(name, count=1))
+        assert component not in properties and aggregate not in properties
+    served.respond(results_server({'status': 'completed'}, {1: page([
+        {'mol_id': 0, 'p_sens_class': bad, 'p_nonsens_class': 1.0, 'probability': bad},
+        {'mol_id': 1, 'probability': 0.0}])}))
+    assert properties_of(poll('skin_doctor_cp')) == {'skin_nonsensitization_p_value': 1.0}
+    result = poll('np_scout')
+    assert result['status'] == 'partial' and properties_of(result) == {'np_likeness': 0.0}
+
+
+def test_contract_enforces_score_count_and_uncertainty_domains():
+    schema = SCHEMA['properties']['measurements']['items']['properties']['properties']
+    validator = Draft202012Validator(schema)
+    for name in schema['properties']:
+        if name.endswith(('_count', '_coverage')) or name == 'awesom_total_uncertainty':
+            continue
+        assert validator.is_valid({name: 0}) and validator.is_valid({name: 1})
+        for value in (True, -0.1, 1.1):
+            assert not validator.is_valid({name: value}), name
+    assert not validator.is_valid({'cyp1a2_substrate': 0.4})
+    assert not validator.is_valid({'cyp_substrate_count': 10})
+    assert not validator.is_valid({'som_count': 0.5})
+    assert validator.is_valid({'awesom_total_uncertainty': 1.2})
 
 
 def test_nonfinite_and_missing_values_are_omitted_never_zero(served):
@@ -393,11 +557,13 @@ def test_huge_integers_are_omitted_instead_of_crashing_the_poll(served):
     assert output['status'] == 'partial' and output['result']['exclusions'][0]['id'] == 'm0'
 
 
-def test_string_flags_are_parsed_not_truthy(served):
-    atoms = [{'mol_id': 0, 'prediction': 0.9, 'prediction_binary': 'False'},
-             {'mol_id': 0, 'prediction': 0.8, 'prediction_binary': 'true'},
-             {'mol_id': 0, 'prediction': 0.7, 'prediction_binary': 'maybe'}]
+def test_string_flags_are_parsed_and_an_unknown_flag_withholds_the_count(served):
+    atoms = [{'mol_id': 0, 'atom_id': 0, 'prediction': 0.9, 'prediction_binary': 'False'},
+             {'mol_id': 0, 'atom_id': 1, 'prediction': 0.8, 'prediction_binary': 'true'},
+             {'mol_id': 0, 'atom_id': 2, 'prediction': 0.7, 'prediction_binary': 'maybe'}]
     served.respond(results_server({'status': 'completed'}, {1: page(atoms)}))
+    assert 'som_count' not in properties_of(poll('fame3r', count=1))
+    served.respond(results_server({'status': 'completed'}, {1: page(atoms[:2])}))
     assert properties_of(poll('fame3r', count=1))['som_count'] == 1.0
 
 
@@ -434,6 +600,67 @@ def test_unparseable_input_is_excluded_without_failing_its_batch(served):
     assert output['result']['exclusions'] == [{'id': 'm1', 'reason': 'No NERDD prediction returned'}]
 
 
+@pytest.mark.parametrize('extra', [{}, {'input_smiles': None}])
+def test_real_echoes_are_checked_even_without_parsed_smiles(served, extra):
+    served.respond(results_server({'status': 'completed'}, {1: page([
+        {'mol_id': 0, 'input_text': 'CC', 'probability': 0.92, **extra},
+        {'mol_id': 1, 'input_text': 'C', 'probability': 0.17, **extra}])}))
+    with pytest.raises(ValueError, match='identity'):
+        poll('np_scout')
+
+
+def test_unparsed_placeholder_never_becomes_a_score(served):
+    served.respond(results_server({'status': 'completed'}, {1: page([
+        {'mol_id': 0, 'input_text': 'user_input_0', 'input_smiles': None, 'probability': 0.99},
+        {'mol_id': 1, 'input_text': 'CC', 'probability': 0.8}])}))
+    output = poll('np_scout')
+    assert output['status'] == 'partial'
+    assert [m['id'] for m in output['result']['measurements']] == ['m1']
+    assert [m['id'] for m in output['result']['exclusions']] == ['m0']
+
+
+def test_np_scout_live_shape_preserves_the_exclusion_and_correct_identity(served):
+    inputs = [{'id': 'ethanol', 'smiles': 'CCO'}, {'id': 'aspirin', 'smiles': 'CC(=O)Oc1ccccc1C(=O)O'}]
+    reason = 'Molecular weight 46.04 out of range [150, 1500]'
+    job = {'id': 'job-1', 'status': 'completed', 'job_type': 'np-scout', 'num_pages_total': 1}
+    rows = [{'mol_id': 0, 'job_id': 'job-1', 'input_text': 'CCO', 'input_smiles': 'CCO',
+             'probability': None, 'problems': [['invalid_weight', reason]]},
+            {'mol_id': 1, 'job_id': 'job-1', 'input_text': inputs[1]['smiles'],
+             'input_smiles': inputs[1]['smiles'], 'probability': 0.98, 'problems': []}]
+    served.respond(results_server(job, {1: {'data': rows, 'job': job,
+                                  'pagination': {'page': 1, 'is_incomplete': False, 'next_url': None}}}))
+    output = remote.poll('job-1', {'module': 'np_scout', 'molecules': inputs}, context())
+    assert output['status'] == 'partial'
+    Draft202012Validator(SCHEMA).validate(output['result'])
+    assert output['result']['measurements'] == [{**inputs[1], 'properties': {'np_likeness': 0.98}}]
+    assert output['result']['exclusions'] == [{'id': 'ethanol', 'code': 'invalid_weight', 'reason': reason}]
+
+
+def test_exclusion_diagnostics_are_bounded_and_survive_an_entirely_unusable_batch(served):
+    problems = [None, ['invalid'], ['invalid_weight', 'Too\nsmall ' + '!' * 5000]]
+    served.respond(results_server({'status': 'completed'}, {1: page([{'mol_id': 0, 'problems': problems}])}))
+    output = poll('np_scout', count=1)
+    assert output['status'] == 'failed'
+    exclusion, = output['diagnostics']['details']['exclusions']
+    assert exclusion['code'] == 'invalid_weight'
+    assert exclusion['reason'].startswith('Too small') and len(exclusion['reason']) <= 256
+
+
+def test_malformed_problem_records_cannot_replace_the_default_reason(served):
+    served.respond(results_server({'status': 'completed'}, {1: page([
+        {'mol_id': 0, 'problems': [['missing text', None], [' ', 'ignored'], ['only one field']]},
+        {'mol_id': 1, 'probability': 0.5}])}))
+    assert poll('np_scout')['result']['exclusions'] == [{'id': 'm0', 'reason': 'No NERDD prediction returned'}]
+
+
+def test_non_text_echo_and_wrong_placeholder_index_are_rejected(served):
+    for echo in (['C'], 'user_input_1'):
+        served.respond(results_server({'status': 'completed'}, {1: page([
+            {'mol_id': 0, 'input_text': echo, 'input_smiles': None, 'probability': 0.5}])}))
+        with pytest.raises(ValueError, match='identity'):
+            poll('np_scout')
+
+
 def test_ambiguous_echo_without_mol_id_fails_the_batch(served):
     served.respond(results_server({'status': 'completed'}, {1: page([
         {'input_text': 'C', 'probability': 0.5}])}))
@@ -451,7 +678,7 @@ def test_several_rows_for_one_molecule_fail_a_molecule_level_module(served):
 
 def test_smiles_with_whitespace_cannot_shift_nerdd_numbering():
     validator = Draft202012Validator(MANIFEST['operations'][0]['input_schema'])
-    for smiles in ('CC\nCC', 'CC name', ' C'):
+    for smiles in ('CC\nCC', 'CC name', ' C', 'CC\n'):
         assert list(validator.iter_errors({'module': 'np_scout', 'molecules': [{'id': 'a', 'smiles': smiles}]}))
 
 
@@ -489,3 +716,63 @@ def test_real_runtime_queues_without_contact_then_drives_each_job_to_completion(
         assert finished['status'] == 'succeeded'
         Draft202012Validator(SCHEMA).validate(finished['result'])
     assert [request.method for request in served.requests].count('POST') == 2
+
+
+def test_campaign_resumes_and_cites_both_chunks_with_exclusion_reasons(tmp_path, served):
+    from sable_runtime.campaigns import CampaignService
+    from test_agent import ScriptedModel, decision
+
+    registry = SkillRegistry()
+    registry.install(PACKAGE)
+    bindings = {'nerdd': ServiceBinding(ENDPOINT)}
+    assert not registry.available()
+    path = tmp_path / 'campaign.sqlite'
+
+    def open_service(now):
+        service = CampaignService(Ledger(path), registry, registry.available(bindings), services=bindings)
+        service.jobs.clock = lambda: now
+        return service
+
+    service = open_service(1000)
+    campaign = service.create('alice', 'Compare NP-Scout scores and explain exclusions.')['id']
+    inputs = {'module': 'np_scout', 'molecules': molecules(51)}
+    model = ScriptedModel([
+        decision('load_skill', skill_id='nerdd'),
+        decision('execute_operation', skill_id='nerdd', operation_id='predict', inputs=inputs),
+        decision('finish', summary='50 predictions were available. m0 was outside the weight range.',
+                 evidence=['turn-2']),
+    ])
+    service.advance(campaign, 'alice', model)
+    queued = service.advance(campaign, 'alice', model)
+    assert queued['status'] == 'waiting_jobs' and not served.requests
+    first, second = [job['id'] for job in queued['jobs']]
+    remote_ids = iter(['chunk-a', 'chunk-b'])
+
+    def respond(request):
+        if request.method == 'POST':
+            return httpx.Response(200, json={'id': next(remote_ids)})
+        if not request.url.path.endswith('/results'):
+            return httpx.Response(200, json={'status': 'completed'})
+        if 'chunk-b' in request.url.path:
+            return httpx.Response(200, json=page([{'mol_id': 0, 'job_id': 'chunk-b', 'probability': 0.0}]))
+        rows = [{'mol_id': n, 'job_id': 'chunk-a', 'probability': 0.4} for n in range(1, 50)]
+        rows.append({'mol_id': 0, 'job_id': 'chunk-a', 'problems': [['invalid_weight', 'Too light']]})
+        return httpx.Response(200, json=page(rows))
+
+    served.respond(respond)
+    for job_id in [first, second]:
+        service.job_operation(campaign, job_id, 'alice', 'poll')
+    resumed = open_service(1006)
+    waiting = resumed.job_operation(campaign, second, 'alice', 'poll')
+    assert waiting['status'] == 'waiting_jobs' and waiting['results']['turn-2']['kind'] == 'remote_batch'
+    ready = resumed.job_operation(campaign, first, 'alice', 'poll')
+    result = ready['results']['turn-2']
+    assert result['kind'] == 'remote_batch_result' and not result['failures']
+    rows = {m['id']: m['properties'] for batch in result['results'] for m in batch['measurements']}
+    assert len(rows) == 50 and rows['m50']['np_likeness'] == 0.0 and 'm0' not in rows
+    assert [e for batch in result['results'] for e in batch['exclusions']] == [
+        {'id': 'm0', 'code': 'invalid_weight', 'reason': 'Too light'}]
+    final = resumed.advance(campaign, 'alice', model)
+    assert final['status'] == 'completed' and final['report']['evidence'] == ['turn-2']
+    assert final['metrics']['tool_actions'] == 1
+    assert sum(r.method == 'POST' for r in served.requests) == 2
