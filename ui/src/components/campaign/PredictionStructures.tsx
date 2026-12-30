@@ -6,6 +6,7 @@ import { object, readable, Result } from './presentation'
 export function predictionStructures(result: Result): Result[] {
   const outputs = result.kind === 'remote_batch_result' && Array.isArray(result.results) ? result.results.filter(object) : [result]
   return outputs.flatMap(output => {
+    if (output.kind === 'molecular_properties') return []
     const measurements = object(output.measurement) ? [output.measurement] : Array.isArray(output.measurements) ? output.measurements.filter(object) : []
     return measurements.map(row => ({ ...row, provider: output.provider, target: output.protein_scope_id }))
   })

@@ -2761,6 +2761,8 @@ button.secondary:hover:not(:disabled) {
 .campaign-structure-result dd { margin: 0 0 0.75rem; font-variant-numeric: tabular-nums; }
 @media (max-width: 760px) { .campaign-structure-result { grid-template-columns: minmax(0, 1fr); } }
 
+.campaign-data-table .results-table th { text-align: left; }
+.campaign-data-table .results-table td { font-variant-numeric: tabular-nums; }
 .campaign-data-table--properties .results-table table { table-layout: fixed; }
 .campaign-data-table--properties .results-table th:first-child,
 .campaign-data-table--properties .results-table td:first-child {

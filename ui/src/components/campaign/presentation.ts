@@ -7,7 +7,7 @@ export type Presentation = { version: 1; title: string; summary: string; blocks:
 export type Result = Record<string, unknown>
 export const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
 const records = (value: unknown) => Array.isArray(value) ? value.filter(object) : []
-export const readable = (value: string) => ({ tpsa: 'TPSA', logp: 'LogP', qed: 'QED', smiles: 'SMILES' }[value] || value.replace(/[_-]/g, ' ').replace(/^./, letter => letter.toUpperCase()))
+export const readable = (value: string) => ({ tpsa: 'TPSA', logp: 'LogP', qed: 'QED', smiles: 'SMILES', nerdd: 'NERDD' }[value] || value.replace(/[_-]/g, ' ').replace(/^./, letter => letter.toUpperCase()))
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
 
 function validPresentation(value: unknown): value is Presentation {
@@ -18,6 +18,79 @@ function validPresentation(value: unknown): value is Presentation {
     if (block.type === 'molecules') return Array.isArray(block.items) && block.items.length <= 1000 && block.items.every(row => object(row) && typeof row.id === 'string' && typeof row.smiles === 'string')
     return block.type === 'chart' && ['line', 'scatter', 'distribution'].includes(String(block.style)) && typeof block.x_label === 'string' && typeof block.y_label === 'string' && Array.isArray(block.points) && block.points.length <= 10000 && block.points.every(p => object(p) && finite(p.x) && finite(p.y))
   })
+}
+
+const nerddModules: Record<string, string> = {
+  cyplebrity: 'CYPlebrity', cypstrate: 'CYPstrate', hitdexter3: 'Hit Dexter 3',
+  np_scout: 'NP-Scout', skin_doctor_cp: 'Skin Doctor CP', fame3r: 'FAME 3R', awesom: 'AweSOM',
+}
+
+function propertyLabel(name: string) {
+  // Version 1 stored the same two conformal p-values under probability keys.
+  const labels: Record<string, string> = {
+    skin_sensitization_probability: 'Sensitizing class p-value',
+    skin_nonsensitization_probability: 'Non-sensitizing class p-value',
+    skin_sensitization_p_value: 'Sensitizing class p-value',
+    skin_nonsensitization_p_value: 'Non-sensitizing class p-value',
+    np_likeness: 'NP likeness',
+    awesom_total_uncertainty: 'Mean per-atom total uncertainty',
+  }
+  return labels[name] || readable(name).replace(/^Cyp([0-9a-z]*)\b/, isozyme => isozyme.toUpperCase())
+    .replace(/^(Awesom )?som\b/i, 'Site of metabolism')
+}
+
+function unsuccessfulJobs(failures: Result[]): Block {
+  return {
+    type: 'table', title: 'Unsuccessful jobs',
+    columns: [{ key: 'job', label: 'Job' }, { key: 'status', label: 'Status' }, { key: 'error', label: 'Error' }],
+    rows: failures.map(f => ({ job: String(f.job_id), status: readable(String(f.status || 'failed')), error: f.error ? readable(String(f.error)) : null })),
+  }
+}
+
+function propertyResults(outputs: Result[], failures: Result[]): Presentation {
+  const rows: DataRow[] = [], exclusions: DataRow[] = []
+  const columns = new Map<string, string>()
+  const sources = new Set<string>()
+  for (const output of outputs) {
+    const name = String(output.module || '')
+    const source = output.provider === 'nerdd' ? `NERDD · ${nerddModules[name] || readable(name)}` : readable(String(output.provider || ''))
+    sources.add(source)
+    for (const item of records(output.measurements)) {
+      const row: DataRow = { molecule: String(item.id), smiles: String(item.smiles), source }
+      if (object(item.properties)) for (const [property, value] of Object.entries(item.properties)) {
+        if (!finite(value)) continue
+        const key = `property:${property}`
+        columns.set(key, propertyLabel(property))
+        row[key] = value
+      }
+      rows.push(row)
+    }
+    for (const item of records(output.exclusions)) {
+      exclusions.push({ molecule: String(item.id), source, code: item.code ? String(item.code) : null, reason: String(item.reason) })
+    }
+  }
+
+  const title = sources.size === 1 ? [...sources][0] || 'Molecular properties' : 'Molecular properties'
+  const identity = [{ key: 'molecule', label: 'Molecule' }]
+  if (sources.size > 1) identity.push({ key: 'source', label: 'Source' })
+  const blocks: Block[] = [{
+    type: 'table', title: 'Predicted properties', rows,
+    columns: [...identity, ...[...columns].map(([key, label]) => ({ key, label })), { key: 'smiles', label: 'SMILES' }],
+  }]
+  if (exclusions.length) {
+    const codes = exclusions.some(row => row.code) ? [{ key: 'code', label: 'Code' }] : []
+    blocks.push({ type: 'table', title: 'Excluded molecules', rows: exclusions,
+      columns: [...identity, ...codes, { key: 'reason', label: 'Reason' }] })
+  }
+  if (failures.length) blocks.push(unsuccessfulJobs(failures))
+  blocks.push({ type: 'molecules', title: 'Evaluated molecules', items: rows.map(row => ({ id: String(row.molecule), smiles: String(row.smiles) })) })
+
+  const counts = [`${rows.length} evaluated`, `${exclusions.length} excluded`]
+  if (failures.length) counts.push(`${failures.length} unsuccessful job${failures.length === 1 ? '' : 's'}`)
+  const note = outputs.some(output => output.module === 'skin_doctor_cp')
+    ? 'Conformal p-values describe compatibility with each class. They do not estimate the probability of sensitization.'
+    : 'Model predictions. A dash indicates a missing value.'
+  return { version: 1, title, summary: `${counts.join(' · ')}. ${note}`, blocks }
 }
 
 export function present(result: Result): Presentation {
@@ -87,8 +160,17 @@ export function present(result: Result): Presentation {
     blocks.push({ type: 'table', title: 'Ranked candidates', columns: [{ key: 'molecule', label: 'Candidate' }, { key: 'rank', label: 'Rank' }, { key: 'pareto_front', label: 'Pareto front' }, { key: 'smiles', label: 'SMILES' }, ...[...names].map(name => ({ key: `objective:${name}`, label: readable(name) }))], rows })
     blocks.push({ type: 'molecules', title: 'Ranked molecules', items: rows.filter(row => row.smiles).map(row => ({ id: String(row.molecule), smiles: String(row.smiles), label: `${row.rank === null ? 'Unranked' : `Rank ${row.rank}`} · ${row.molecule}` })) })
   }
-  if (['boltz_prediction', 'boltz_screen', 'remote_batch_result'].includes(String(result.kind))) {
-    const outputs = result.kind === 'remote_batch_result' ? records(result.results) : [result]
+  const outputs = result.kind === 'remote_batch_result' ? records(result.results) : [result]
+  if (outputs.length && outputs.every(output => output.kind === 'molecular_properties')) {
+    return propertyResults(outputs, records(result.failures))
+  }
+  if (result.kind === 'remote_batch_result' && !outputs.length) {
+    const failures = records(result.failures)
+    title = 'Batch results'
+    summary = 'No jobs returned usable results. See Calculations for details.'
+    if (failures.length) blocks.push(unsuccessfulJobs(failures))
+  }
+  if (outputs.some(output => output.kind === 'boltz_prediction' || output.kind === 'boltz_screen')) {
     const rows: DataRow[] = []
     for (const output of outputs) {
       const measurements = output.kind === 'boltz_prediction' && object(output.measurement) ? [output.measurement] : records(output.measurements)
