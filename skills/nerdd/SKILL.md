@@ -1,57 +1,58 @@
 ---
 name: nerdd
-description: Predict ADMET-style properties with NERDD modules (CYP inhibition and substrate liability, sites of metabolism, promiscuity, skin sensitization, natural-product likeness) with explicit molecule identities and partial-result exclusions.
+description: Use NERDD to predict CYP inhibition or substrate status, promiscuity, skin sensitization conformal p-values, natural-product likeness, or molecule-level summaries of metabolic sites.
 ---
 
-Use `predict` with one `module` and uniquely identified molecules (maximum 100). The
-operation queues durable NERDD jobs; only the runtime's submit handler contacts the
-service. Large inputs are split into several independently tracked jobs per NERDD's
-batch limits. Wait for every job to resolve before using results. Do not resubmit
-because a job is still running. The runtime polls every five seconds with a 900-second
-job limit.
+Use `predict` with one `module` and 1–100 `molecules`. Each molecule needs a unique
+`id` and a whitespace-free `smiles` string. Keep IDs consistent across modules.
 
-Pick the module that matches the question; run several `predict` actions for several
-questions.
+The public `nerdd` service at `https://nerdd.univie.ac.at/api` receives the submitted
+SMILES. Only send proprietary structures to an organization-controlled deployment.
+Anonymous use has quotas. If a 403 reports an exhausted quota, stop and try a
+smaller batch later. Check the provider's terms for commercial use of Skin Doctor CP,
+FAME 3R and AweSOM.
 
-| module | question | properties (numbers) |
-|---|---|---|
-| `cyplebrity` | Does it inhibit a CYP enzyme? | `cyp1a2/2c9/2c19/2d6/3a4_inhibition` (probability 0-1), `cyp_inhibition_risk` (max of all five; omitted if any is missing) |
-| `cypstrate` | Is it metabolized by a CYP enzyme? | `cyp1a2/2a6/2b6/2c8/2c9/2c19/2d6/2e1/3a4_substrate` (1 = substrate, 0 = non-substrate), `cyp_substrate_coverage`, `cyp_substrate_count` |
-| `hitdexter3` | Is it a promiscuous (frequent) hitter? | six `promiscuity_*` probabilities, `promiscuity_risk` (max of all six; omitted if any is missing) |
-| `np_scout` | Is it natural-product-like? | `np_likeness` (probability) |
-| `skin_doctor_cp` | Skin sensitization? | `skin_sensitization_probability`, `skin_nonsensitization_probability` |
-| `fame3r` | Where is it metabolized? | `som_max_probability`, `som_mean_probability`, `som_count` |
-| `awesom` | Where is it metabolized (with uncertainty)? | `awesom_som_*` equivalents, `awesom_total_uncertainty` |
+## Choosing a module
 
-Use only completed job measurements and preserve property names. These are model
-predictions, not experimental assay results, and not safety or toxicity conclusions.
-Probabilities are the module's own scores; do not combine or compare them across
-modules as if they shared a scale. Lower inhibition, promiscuity or sensitization
-numbers are favorable for a drug candidate; higher `np_likeness` means more natural-
-product-like, which is not by itself good or bad.
+| Module | Question | Molecules per SABLE job | Reported properties |
+|---|---|---:|---|
+| `cyplebrity` | Which CYP enzymes may it inhibit? | 50 | Five `cyp*_inhibition` scores and their maximum `cyp_inhibition_risk` |
+| `cypstrate` | Which CYP enzymes may metabolize it? | 50 | Nine possible `cyp*_substrate` flags, `cyp_substrate_coverage` and `cyp_substrate_count` |
+| `hitdexter3` | Is it a frequent hitter? | 50 | Six `promiscuity_*` scores and their maximum `promiscuity_risk` |
+| `np_scout` | How natural-product-like is it? | 50 | `np_likeness` |
+| `skin_doctor_cp` | How compatible is it with each skin sensitization class? | 25 | `skin_sensitization_p_value` and `skin_nonsensitization_p_value` |
+| `fame3r` | How many metabolic sites are predicted? | 10 | `som_max_probability`, `som_mean_probability` and `som_count` |
+| `awesom` | How uncertain are the metabolic site predictions? | 10 | `awesom_som_*` equivalents and `awesom_total_uncertainty` |
 
-CYPstrate returns class labels, encoded as 1.0 (substrate) and 0.0 (non-substrate).
-Its consensus model abstains ("No prediction") when its classifiers disagree: the
-isozyme is then omitted, never replaced by zero. `cyp_substrate_coverage` counts how
-many of the nine isozymes resolved, and `cyp_substrate_count` is reported only when
-all nine did, so an abstention can never look like a clean molecule.
+Queue a separate action for each module. The runtime splits larger requests,
+submits each job once and polls every five seconds for up to 900 seconds. Wait for
+all jobs returned by the action. Do not submit a duplicate while a job is pending.
+A single job resolves to `molecular_properties`. For a split batch, inspect every
+entry in `results` and report unsuccessful jobs from `failures` separately.
 
-FAME3R and AweSOM predict per atom. The skill reduces each molecule to the highest and
-mean atom probability and the number of atoms flagged as sites of metabolism; it does
-not return per-atom detail. Missing or non-finite values are omitted, never zero.
-Molecules with no usable prediction are explicit `exclusions`; a batch where every
-molecule is excluded fails.
+## Interpreting results
 
-NERDD's service `nerdd` is an origin such as `https://nerdd.univie.ac.at/api`; no
-credential is used. Molecule SMILES are sent to that public server: do not submit
-proprietary structures to it unless the deployment points `nerdd` at a service the
-organization controls. Anonymous use is quota-limited (HTTP 403 means the quota is
-exhausted; retry later with fewer molecules).
+Preserve property names and use only recorded measurements. These model predictions
+cannot establish experimental activity or safety. Compare scores within the same
+endpoint. Higher `np_likeness` means more natural-product-like. A risk maximum is
+available only when every component resolved. Do not rank incomplete panels by
+the maximum of their available scores.
 
-Transport has no retries or redirects, a 20-second I/O timeout, a 30-second elapsed
-check and a 4 MB decoded-response limit per request. Submit makes one POST. Poll reads
-one status page and then bounded result pages; a result page that is not ready yet
-leaves the job running for the next poll. NERDD advertises result pages indefinitely
-when its entry count is unknown, so pagination is capped by the submitted molecule
-count. Module parameters are fixed to the values NERDD requires (for example
-NP-Scout `contour_lines=False`, FAME3R `fame_score=False`); they are not model inputs.
+CYPstrate reports 1 for a substrate and 0 for a non-substrate. The consensus model
+can abstain. Coverage counts resolved isozymes, and the substrate count requires
+all nine. An omitted flag remains unknown.
+
+Skin Doctor CP reports **conformal class p-values**. They describe compatibility
+with each class, can both be high or low, and need not sum to one. Never interpret
+0.7 as a 70% chance of sensitization or rank toxicity by either p-value alone.
+Version 1 stored these same p-values under keys ending in `_probability`.
+
+FAME 3R and AweSOM summarize the available per-atom probabilities. A site count
+requires a valid flag for every returned atom. `awesom_total_uncertainty` is the
+mean of the available per-atom total uncertainties. These summaries cannot identify
+which atom is a site. Invalid or duplicate atom identities exclude the molecule.
+
+Missing or invalid scores remain unknown. Report `exclusions` with each affected
+ID, the optional provider `code` and the `reason`. For example, NP-Scout can exclude
+a structure for `invalid_weight`. An entirely excluded job fails and carries its
+exclusions in the job diagnostics.
