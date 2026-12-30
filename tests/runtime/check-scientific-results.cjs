@@ -58,3 +58,60 @@ assert.equal(iframe.props.sandbox, 'allow-scripts allow-downloads')
 assert.equal(iframe.props.referrerPolicy, 'no-referrer')
 assert.equal(rendered.find(n => n.type === structures.PredictionStructures).props.campaignId, 'campaign-a')
 console.log('PASS: SVG export, opt-in isolated plot viewer, campaign ownership context and molecule-specific structures.')
+
+// NERDD records property columns per molecule. The live exclusion came from NP-Scout.
+const scout = {
+  kind: 'molecular_properties', provider: 'nerdd', module: 'np_scout', level: 'molecule',
+  measurements: [{ id: 'aspirin', smiles: 'CC(=O)Oc1ccccc1C(=O)O', properties: { np_likeness: 0.98 } }],
+  exclusions: [{ id: 'ethanol', code: 'invalid_weight', reason: 'Molecular weight 46.04 out of range [150, 1500]' }],
+}
+const scored = exportsObject.present(scout)
+assert.match(scored.title, /NERDD.*NP-Scout/)
+assert.equal(scored.blocks[0].rows[0].molecule, 'aspirin')
+assert.equal(scored.blocks[0].rows[0]['property:np_likeness'], 0.98)
+assert.match(exportsObject.csv(scored.blocks[0]), /0.98/)
+const excluded = scored.blocks.find(b => b.title === 'Excluded molecules')
+assert.equal(excluded.rows[0].molecule, 'ethanol')
+assert.equal(excluded.rows[0].code, 'invalid_weight')
+assert.match(excluded.rows[0].reason, /46\.04/)
+assert.deepEqual(Array.from(structures.predictionStructures(scout)), [])
+
+const second = { ...scout, measurements: [{ id: 'b', smiles: 'CC', properties: { np_likeness: 0 } }], exclusions: [] }
+const split = { kind: 'remote_batch_result', results: [scout, second], failures: [{ job_id: 'failed-id', status: 'failed', error: 'remote_job_failed' }] }
+const splitView = exportsObject.present(split)
+assert.equal(splitView.title, scored.title)
+assert.equal(splitView.blocks[0].rows.length, 2)
+assert.equal(splitView.blocks[0].rows[1]['property:np_likeness'], 0)
+assert.equal(splitView.blocks.find(b => b.title === 'Excluded molecules').rows.length, 1)
+assert.match(JSON.stringify(splitView), /failed-id/)
+assert.doesNotMatch(splitView.summary, /affinity|binding/i)
+assert.equal(structures.predictionStructures(split).length, 0)
+const failedOnly = exportsObject.present({ ...split, results: [] })
+assert.doesNotMatch(failedOnly.title, /binding/i)
+assert.match(JSON.stringify(failedOnly), /failed-id/)
+
+// Previously saved Skin Doctor CP records must also display the corrected scientific meaning.
+for (const suffix of ['p_value', 'probability']) {
+  const skin = exportsObject.present({
+    ...scout, module: 'skin_doctor_cp', exclusions: [],
+    measurements: [{ id: 'x', smiles: 'C', properties: { ['skin_sensitization_' + suffix]: 0.32, ['skin_nonsensitization_' + suffix]: 0.28 } }],
+  })
+  assert.match(skin.summary, /conformal/i)
+  const csv = exportsObject.csv(skin.blocks[0])
+  assert.match(csv, /sensitizing class p-value/i)
+  assert.match(csv, /0.32/)
+  assert.doesNotMatch(csv, /probability/i)
+}
+console.log('PASS: NERDD single and split properties, exclusions, failures, CSV, legacy p-values and structure handling.')
+
+state.length = 0
+props.result = scout
+props.skill = 'nerdd'
+rendered = render()
+const toggle = rendered.find(n => n.type === 'button' && n.props.children === 'Hide molecules')
+assert.equal(toggle.props['aria-expanded'], true)
+toggle.props.onClick()
+rendered = render()
+assert.equal(rendered.find(n => n.type === 'button' && n.props.children === 'View molecules (1)').props['aria-expanded'], false)
+assert.ok(!rendered.some(n => n.type?.name === 'Molecules'))
+console.log('PASS: NERDD molecule visibility and toggle state agree.')
