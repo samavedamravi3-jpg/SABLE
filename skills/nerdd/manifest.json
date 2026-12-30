@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "id": "nerdd",
-  "version": "1.0.0",
-  "description": "Remote NERDD ADMET predictions (CYP inhibition and substrate liability, sites of metabolism, promiscuity, skin sensitization, natural-product likeness) with explicit identities and partial exclusions.",
+  "version": "2.0.0",
+  "description": "Remote NERDD predictions of CYP inhibition and substrate status, promiscuity, natural-product likeness, skin sensitization conformal p-values, and molecule-level summaries of metabolic sites.",
   "operations": [
     {
       "id": "predict",
@@ -31,13 +31,15 @@
               "properties": {
                 "id": {
                   "type": "string",
-                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+                  "pattern": "^(?!.*\\s)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
                 },
                 "smiles": {
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 4096,
-                  "pattern": "^\\S+$"
+                  "not": {
+                    "pattern": "\\s"
+                  }
                 }
               },
               "required": [
@@ -143,118 +145,189 @@
               "properties": {
                 "id": {
                   "type": "string",
-                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+                  "pattern": "^(?!.*\\s)[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
                 },
                 "smiles": {
                   "type": "string",
                   "minLength": 1,
-                  "maxLength": 4096
+                  "maxLength": 4096,
+                  "not": {
+                    "pattern": "\\s"
+                  }
                 },
                 "properties": {
                   "type": "object",
                   "additionalProperties": false,
                   "properties": {
                     "awesom_som_count": {
-                      "type": "number"
+                      "type": "integer",
+                      "minimum": 0
                     },
                     "awesom_som_max_probability": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "awesom_som_mean_probability": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "awesom_total_uncertainty": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "description": "Mean of available per-atom total uncertainty values."
                     },
                     "cyp1a2_inhibition": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "cyp1a2_substrate": {
-                      "type": "number"
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "cyp2a6_substrate": {
-                      "type": "number"
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "cyp2b6_substrate": {
-                      "type": "number"
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "cyp2c19_inhibition": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "cyp2c19_substrate": {
-                      "type": "number"
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "cyp2c8_substrate": {
-                      "type": "number"
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "cyp2c9_inhibition": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "cyp2c9_substrate": {
-                      "type": "number"
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "cyp2d6_inhibition": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "cyp2d6_substrate": {
-                      "type": "number"
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "cyp2e1_substrate": {
-                      "type": "number"
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "cyp3a4_inhibition": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "cyp3a4_substrate": {
-                      "type": "number"
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "cyp_inhibition_risk": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "cyp_substrate_count": {
-                      "type": "number"
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9
                     },
                     "cyp_substrate_coverage": {
-                      "type": "number"
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9
                     },
                     "np_likeness": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "promiscuity_cell_based": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "promiscuity_cell_based_extended": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "promiscuity_cell_based_extended_high": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "promiscuity_cell_based_high": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "promiscuity_risk": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "promiscuity_target_based": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "promiscuity_target_based_high": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
-                    "skin_nonsensitization_probability": {
-                      "type": "number"
+                    "skin_nonsensitization_p_value": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1,
+                      "description": "Conformal class p-value. Do not interpret it as a class probability."
                     },
-                    "skin_sensitization_probability": {
-                      "type": "number"
+                    "skin_sensitization_p_value": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1,
+                      "description": "Conformal class p-value. Do not interpret it as a class probability."
                     },
                     "som_count": {
-                      "type": "number"
+                      "type": "integer",
+                      "minimum": 0
                     },
                     "som_max_probability": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "som_mean_probability": {
-                      "type": "number"
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     }
                   },
                   "minProperties": 1
@@ -284,6 +357,11 @@
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 256
+                },
+                "code": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
                 }
               },
               "required": [
