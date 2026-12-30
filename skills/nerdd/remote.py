@@ -12,6 +12,7 @@ numbers; absent or abstained predictions are omitted, never replaced by zero.
 import json
 import math
 import re
+from statistics import mean
 import time
 
 import httpx
@@ -66,7 +67,7 @@ MODULES = {
     },
     'skin_doctor_cp': {
         'api_id': 'skin-doctor-cp', 'level': 'molecule', 'batch_size': 25, 'params': {},
-        'properties': ('skin_sensitization_probability', 'skin_nonsensitization_probability'),
+        'properties': ('skin_sensitization_p_value', 'skin_nonsensitization_p_value'),
     },
     'fame3r': {
         'api_id': 'fame3r', 'level': 'atom', 'batch_size': 10,
@@ -82,16 +83,20 @@ MODULES = {
 
 
 def _number(value):
-    """Return a finite float, or None for nulls, strings that are not numbers, and NaN."""
-    if isinstance(value, bool):
-        return float(value)
-    if isinstance(value, (int, float, str)):
-        try:
-            number = float(value.strip() if isinstance(value, str) else value)
-        except (ValueError, OverflowError):  # not numeric, or an integer too large for a float
-            return None
-        return number if math.isfinite(number) else None
-    return None
+    """Read a finite nonnegative number. Booleans are reserved for flags."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def _unit_score(value):
+    """Probabilities and conformal p-values share bounds but have distinct meanings."""
+    number = _number(value)
+    return number if number is not None and number <= 1 else None
 
 
 def _flag(value):
@@ -108,7 +113,7 @@ def _flag(value):
 def _mapped(row, fields):
     values = {}
     for source, name in fields.items():
-        number = _number(row.get(source))
+        number = _unit_score(row.get(source))
         if number is not None:
             values[name] = number
     return values
@@ -117,9 +122,9 @@ def _mapped(row, fields):
 def _substrate_label(value):
     """Encode a CYPstrate label. An abstention ("No prediction") is missing, not 0.0."""
     label = str(value or '').strip().lower().replace('_', '-').replace(' ', '-')
-    if label.startswith('non-substrate'):
+    if label == 'non-substrate':
         return 0.0
-    if label.startswith('substrate'):
+    if label == 'substrate':
         return 1.0
     return None
 
@@ -154,21 +159,21 @@ def _with_maximum(fields, name):
     return extract
 
 
-def _site_of_metabolism(prefix, extra=None):
-    """Reduce per-atom site-of-metabolism rows to molecule-level numbers."""
+def _site_of_metabolism(prefix, *, uncertainty=False):
+    """Summarize identified atoms. A missing flag leaves the total unknown."""
     def extract(rows):
         values = {}
-        probabilities = [n for n in (_number(row.get('prediction')) for row in rows) if n is not None]
+        probabilities = [p for row in rows if (p := _unit_score(row.get('prediction'))) is not None]
         if probabilities:
             values[prefix + 'som_max_probability'] = max(probabilities)
             values[prefix + 'som_mean_probability'] = sum(probabilities) / len(probabilities)
-        flags = [flag for flag in (_flag(row.get('prediction_binary')) for row in rows) if flag is not None]
-        if flags:
-            values[prefix + 'som_count'] = float(sum(flags))
-        for source, name in (extra or {}).items():
-            numbers = [n for n in (_number(row.get(source)) for row in rows) if n is not None]
+        flags = [_flag(row.get('prediction_binary')) for row in rows]
+        if None not in flags:
+            values[prefix + 'som_count'] = sum(flags)
+        if uncertainty:
+            numbers = [n for row in rows if (n := _number(row.get('total_uncertainty'))) is not None]
             if numbers:
-                values[name] = sum(numbers) / len(numbers)
+                values['awesom_total_uncertainty'] = mean(numbers)
         return values
     return extract
 
@@ -179,10 +184,10 @@ EXTRACTORS = {
     'hitdexter3': _with_maximum(PROMISCUITY, 'promiscuity_risk'),
     'np_scout': lambda rows: _mapped(rows[0], {'probability': 'np_likeness'}),
     'skin_doctor_cp': lambda rows: _mapped(rows[0], {
-        'p_sens_class': 'skin_sensitization_probability',
-        'p_nonsens_class': 'skin_nonsensitization_probability'}),
+        'p_sens_class': 'skin_sensitization_p_value',
+        'p_nonsens_class': 'skin_nonsensitization_p_value'}),
     'fame3r': _site_of_metabolism(''),
-    'awesom': _site_of_metabolism('awesom_', {'total_uncertainty': 'awesom_total_uncertainty'}),
+    'awesom': _site_of_metabolism('awesom_', uncertainty=True),
 }
 
 
@@ -217,6 +222,8 @@ def _request(context, method, path, *, accept=(200,), **kwargs):
                     raise http_error('NERDD request failed', response, response.iter_bytes,
                                      deadline=deadline,
                                      submission_rejected=submitting and response.status_code in REJECTED_STATUSES)
+                if response.status_code in (202, 404):
+                    return response.status_code, None  # Accepted result-page signals have no usable body.
                 content = bytearray()
                 for chunk in response.iter_bytes():
                     content.extend(chunk)
@@ -247,77 +254,118 @@ def submit(payload, context):
     return {'remote_id': _job_id((job or {}).get('id'))}
 
 
-def _rows_by_molecule(rows, molecules):
-    """Group result rows under the SABLE molecule they belong to.
+def _unparsed(row):
+    # A parse failure can have an aligned mol_id and a synthetic echo. It cannot
+    # supply a measurement, even if the provider also sent numeric fields.
+    return ('input_smiles' in row and row['input_smiles'] is None) or (
+        'input_smiles' not in row and row.get('input_text') == f"user_input_{row.get('mol_id')}")
 
-    NERDD numbers molecules with ``mol_id`` in submission order, which is the primary
-    key. ``input_text`` echoes the submitted string, so when both are present they
-    must agree: a disagreement means NERDD skipped, split or merged an input and every
-    later ``mol_id`` may be shifted, so the batch fails instead of guessing.
-    Without a usable ``mol_id`` the echo is the identity, but only when unambiguous.
-    (``input_smiles`` is canonicalized by NERDD, so it is never an identity.)
-    """
+
+def _rows_by_molecule(rows, molecules):
+    """Check submission indices against raw echoes. Parsed SMILES may be canonicalized."""
     by_text = {}
     for index, molecule in enumerate(molecules):
-        by_text.setdefault(molecule['smiles'].strip(), []).append(index)
+        by_text.setdefault(molecule['smiles'], []).append(index)
     grouped = {}
     for row in rows:
         index, echo = row.get('mol_id'), row.get('input_text')
-        echo = echo.strip() if isinstance(echo, str) and echo.strip() else None
-        if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(molecules):
-            # NERDD keeps numbering aligned for inputs it cannot parse, answering with a
-            # placeholder echo ("user_input_N") and no parsed SMILES: nothing to compare.
-            parsed = row.get('input_smiles') is not None
-            if parsed and echo is not None and echo != molecules[index]['smiles'].strip():
+        if echo is not None and not isinstance(echo, str):
+            raise ValueError('NERDD result identity is invalid')
+        echo = (echo or '').strip()
+        if type(index) is int and 0 <= index < len(molecules):
+            placeholder = _unparsed(row) and echo == f'user_input_{index}'
+            if echo and not placeholder and echo != molecules[index]['smiles']:
                 raise ValueError('NERDD result identity does not match the submitted molecule')
         else:
-            matches = by_text.get(echo, []) if echo else []
-            if len(matches) > 1:
-                raise ValueError('NERDD result identity is ambiguous')
-            index = matches[0] if matches else None
-        if index is not None:
-            grouped.setdefault(index, []).append(row)
+            matches = by_text.get(echo, [])
+            if len(matches) != 1:
+                raise ValueError('NERDD result identity is missing or ambiguous')
+            index = matches[0]
+        grouped.setdefault(index, []).append(row)
     return grouped
 
 
+def _exclusion(molecule, rows, reason='No NERDD prediction returned'):
+    """Keep the first usable provider problem, bounded to the public exclusion schema."""
+    for row in rows:
+        problems = row.get('problems')
+        if not isinstance(problems, list):
+            continue
+        for problem in problems:
+            if not isinstance(problem, list) or len(problem) != 2:
+                continue
+            code, message = problem
+            if isinstance(code, str) and isinstance(message, str) and code.strip() and message.strip():
+                return {'id': molecule['id'], 'code': ' '.join(code.split())[:64],
+                        'reason': ' '.join(message.split())[:256]}
+    return {'id': molecule['id'], 'reason': reason}
+
+
+def _check_job(job, remote_id, module):
+    if (not isinstance(job, dict) or job.get('id', remote_id) != remote_id
+            or job.get('job_type', module) not in (module, _spec(module)['api_id'])):
+        raise ValueError('NERDD job identity does not match the requested job and module')
+
+
 def _read_results(remote_id, job, payload, context):
-    molecules = payload['molecules']
-    # NERDD treats an unknown entry count as infinite and advertises a next page
-    # forever, so pagination is bounded independently of the server's hints.
-    limit = len(molecules) + 5
+    # With an unknown entry count NERDD can advertise a next page forever.
+    # A known page count takes precedence over missing or stale links.
+    module = payload['module']
+    limit = len(payload['molecules']) + 5
     total = job.get('num_pages_total')
-    known = isinstance(total, int) and not isinstance(total, bool) and total > 0
-    if known:
-        limit = min(limit, total)
-    path = '/' + _spec(payload['module'])['api_id'] + '/jobs/' + remote_id + '/results'
+    path = '/' + _spec(module)['api_id'] + '/jobs/' + remote_id + '/results'
     deadline = time.monotonic() + POLL_DEADLINE_SECONDS
-    rows, complete = [], False
+    rows = []
     for page in range(1, limit + 1):
         if time.monotonic() > deadline:
             raise DiagnosticError('NERDD result pagination exceeded its time bound')
         status, body = _request(context, 'GET', path, accept=(200, 202, 404), params={'page': page})
         if status == 202:
-            return None  # The page is not ready yet; the next poll retries.
+            return None  # Poll again without publishing any of the earlier pages.
         if status == 404:
-            # A completed job must have its first page, and every advertised page.
-            if page == 1 or (known and page <= total):
+            if page == 1 or total is not None:
                 raise DiagnosticError('NERDD result page is missing', http_status=404)
-            complete = True
-            break
-        data = (body or {}).get('data')
+            return rows
+        if not body:
+            raise ValueError('NERDD result page is empty')
+        page_job = body.get('job', {})
+        _check_job(page_job, remote_id, module)
+        page_total = page_job.get('num_pages_total')
+        if page_total is not None:
+            if total is not None and total != page_total:
+                raise ValueError('NERDD result page counts disagree')
+            total = page_total
+        if total is not None and (type(total) is not int or not page <= total <= limit):
+            raise ValueError('NERDD result pagination exceeded its bounds')
+        pagination = body.get('pagination', {})
+        if not isinstance(pagination, dict):
+            raise ValueError('NERDD result pagination is invalid')
+        number = pagination.get('page', page)
+        if type(number) is not int or number != page:
+            raise ValueError('NERDD returned the wrong result page')
+        incomplete = pagination.get('is_incomplete', False)
+        if type(incomplete) is not bool:
+            raise ValueError('NERDD page completion flag is invalid')
+        if incomplete:
+            return None
+        data = body.get('data')
         if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
             raise ValueError('NERDD result page is invalid')
+        if any(row.get('job_id', remote_id) != remote_id for row in data):
+            raise ValueError('NERDD result job identity does not match the requested job')
         rows.extend(data)
         if len(rows) > MAX_ROWS:
             raise ValueError('NERDD returned excess result rows')
-        pagination = (body or {}).get('pagination')
-        if (known and page == total) or not isinstance(pagination, dict) or not pagination.get('next_url'):
-            complete = True
-            break
-    if not complete:
-        # Never turn a truncated read into "no prediction" exclusions.
-        raise ValueError('NERDD result pagination exceeded its bounds')
-    return rows
+        if total is not None:
+            if page == total:
+                return rows
+        elif 'next_url' not in pagination:
+            raise ValueError('NERDD did not indicate whether the result page is final')
+        elif pagination['next_url'] is None:
+            return rows
+        elif not isinstance(pagination['next_url'], str) or not pagination['next_url'].strip():
+            raise ValueError('NERDD next page indicator is invalid')
+    raise ValueError('NERDD result pagination exceeded its bounds')
 
 
 def poll(remote_id, payload, context):
@@ -325,6 +373,7 @@ def poll(remote_id, payload, context):
     spec = _spec(payload['module'])
     _, job = _request(context, 'GET', '/' + spec['api_id'] + '/jobs/' + remote_id)
     job = job or {}
+    _check_job(job, remote_id, payload['module'])
     status = str(job.get('status', '')).strip().lower()
     if status == 'failed':
         return failed_job('NERDD job failed for module ' + payload['module'], context,
@@ -336,16 +385,26 @@ def poll(remote_id, payload, context):
         return {'status': 'running'}
     molecules = payload['molecules']
     extract = EXTRACTORS[payload['module']]
-    measurements = []
-    for index, group in sorted(_rows_by_molecule(rows, molecules).items()):
-        if spec['level'] == 'molecule' and len(group) != 1:
+    grouped = _rows_by_molecule(rows, molecules)
+    measurements, exclusions = [], []
+    for index, molecule in enumerate(molecules):
+        group = grouped.get(index, [])
+        if spec['level'] == 'molecule' and len(group) > 1:
             raise ValueError('NERDD returned several rows for one molecule')
+        if not group or any(_unparsed(row) for row in group):
+            exclusions.append(_exclusion(molecule, group))
+            continue
+        if spec['level'] == 'atom':
+            atom_ids = [row.get('atom_id') for row in group]
+            if (any(type(atom) is not int or atom < 0 for atom in atom_ids)
+                    or len(set(atom_ids)) != len(atom_ids)):
+                exclusions.append(_exclusion(molecule, group, 'Invalid or duplicate NERDD atom identity'))
+                continue
         properties = extract(group)
         if properties:
-            measurements.append({**molecules[index], 'properties': properties})
-    accepted = {row['id'] for row in measurements}
-    exclusions = [{'id': row['id'], 'reason': 'No NERDD prediction returned'}
-                  for row in molecules if row['id'] not in accepted]
+            measurements.append({**molecule, 'properties': properties})
+        else:
+            exclusions.append(_exclusion(molecule, group))
     if not measurements:
         return failed_job('NERDD returned no usable predictions', context,
                           details={'exclusions': exclusions, 'remote_id': remote_id})
